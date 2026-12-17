@@ -1,5 +1,11 @@
 # Todoist Changelog
 
+## [Create Task from Clipboard and Selected Text] - {PR_MERGE_DATE}
+
+- Add **Create Task from Clipboard** and **Create Task from Selected Text** commands to quickly save text or links to Todoist without leaving your current app or overwriting your clipboard.
+- Smart routing uses Todoist Quick Add for short single-line text (`<= 160` characters) and structured task creation for bare URLs (`http://`, `https://`, `mailto:`), multi-line notes, and long text (`> 160` characters).
+- Prevent duplicate tasks using a bounded local history with immediate repeat debounce and live task status verification so completed or deleted tasks can be re-added cleanly.
+
 ## [Today for Todoist Improvements] - 2026-12-16
 
 - Filter tasks by schedule, priority, or project. Show project names and choose a primary action for the card.

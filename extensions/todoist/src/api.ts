@@ -4,6 +4,7 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 
+import type { AxiosRequestConfig } from "axios";
 import FormData from "form-data";
 import mime from "mime";
 import { Dispatch, SetStateAction } from "react";
@@ -921,9 +922,9 @@ export async function uploadFile(filePath: string) {
   return data;
 }
 
-export async function getTask(id: string) {
+export async function getTask(id: string, config?: AxiosRequestConfig) {
   const todoistApi = getTodoistApi();
-  const { data } = await todoistApi.get<Task>(`/tasks/${id}`);
+  const { data } = await todoistApi.get<Task>(`/tasks/${id}`, config);
   return data;
 }
 

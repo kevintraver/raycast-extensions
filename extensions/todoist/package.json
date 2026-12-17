@@ -225,6 +225,75 @@
       ]
     },
     {
+      "name": "create-task-from-clipboard",
+      "title": "Create Task from Clipboard",
+      "subtitle": "Todoist",
+      "description": "Save the current clipboard text or link as a Todoist task.",
+      "mode": "no-view",
+      "preferences": [
+        {
+          "name": "shouldCloseMainWindow",
+          "type": "checkbox",
+          "label": "Close window immediately",
+          "description": "When enabled, the Raycast window is closed immediately, allowing you to carry on with other work.",
+          "default": false,
+          "required": false
+        },
+        {
+          "name": "autoCreateLabels",
+          "type": "checkbox",
+          "label": "Create labels automatically",
+          "description": "When enabled, Raycast will parse labels from Quick Add text and create them automatically.",
+          "default": false,
+          "required": false
+        }
+      ],
+      "keywords": [
+        "clipboard",
+        "paste",
+        "save",
+        "add",
+        "quick add",
+        "task",
+        "reminder"
+      ]
+    },
+    {
+      "name": "create-task-from-selected-text",
+      "title": "Create Task from Selected Text",
+      "subtitle": "Todoist",
+      "description": "Save the currently selected text from the frontmost app as a Todoist task.",
+      "mode": "no-view",
+      "preferences": [
+        {
+          "name": "shouldCloseMainWindow",
+          "type": "checkbox",
+          "label": "Close window immediately",
+          "description": "When enabled, the Raycast window is closed immediately, allowing you to carry on with other work.",
+          "default": false,
+          "required": false
+        },
+        {
+          "name": "autoCreateLabels",
+          "type": "checkbox",
+          "label": "Create labels automatically",
+          "description": "When enabled, Raycast will parse labels from Quick Add text and create them automatically.",
+          "default": false,
+          "required": false
+        }
+      ],
+      "keywords": [
+        "selected",
+        "selection",
+        "highlight",
+        "save",
+        "add",
+        "quick add",
+        "task",
+        "reminder"
+      ]
+    },
+    {
       "name": "create-project",
       "title": "Create Project",
       "subtitle": "Todoist",
@@ -781,6 +850,7 @@
     "dev": "ray develop",
     "lint": "ray lint",
     "fix-lint": "ray lint --fix",
+    "test": "node --no-warnings --test --experimental-strip-types src/helpers/quickCapture.test.ts",
     "publish": "npx @raycast/api@latest publish"
   }
 }

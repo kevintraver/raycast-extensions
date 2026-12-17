@@ -1,6 +1,6 @@
 import crypto from "crypto";
-
-export const LINK_SCHEMES = ["http://", "https://", "mailto:"] as const;
+import fs from "fs";
+import path from "path";
 
 export const QUICK_ADD_MAX_CHARS = 160;
 export const TITLE_MAX_CHARS = 140;
@@ -13,9 +13,12 @@ export const DESCRIPTION_SUBTITLE = "Saved with description";
 export const HISTORY_STORAGE_KEY = "todoist.quickCaptureHistory";
 export const HISTORY_LIMIT = 50;
 export const DEBOUNCE_MS = 10_000;
+export const PENDING_TTL_MS = 30_000;
 
 const WHITESPACE_RE = /\s+/g;
 const LINE_SPLIT_RE = /\r\n|[\r\n\u2028\u2029]/;
+const BLOCK_TAG_RE = /<br\s*\/?>|<\/?(?:p|div|li|tr|td|th|h[1-6]|blockquote|pre)\b[^>]*>/gi;
+const MIN_SHORTENED_LINK_TITLE_CHARS = 20;
 
 export type ClipboardInput = {
   text?: string | null;
@@ -23,7 +26,7 @@ export type ClipboardInput = {
   html?: string | null;
 };
 
-export type SkipCode = "empty" | "file" | "no_selection" | "accessibility" | "unsupported";
+export type SkipCode = "empty" | "file" | "no_selection" | "permission" | "unsupported";
 
 export type SkipAction = {
   kind: "skip";
@@ -35,7 +38,6 @@ export type SkipAction = {
 export type QuickAddAction = {
   kind: "quickAdd";
   text: string;
-  content: string;
 };
 
 export type StructuredTaskAction = {
@@ -56,11 +58,15 @@ export type SavedRecord = {
   savedAt: number;
 };
 
-export type TaskLiveness = "open" | "closed" | "unknown";
+export type TaskLiveness = { status: "open"; content?: string } | { status: "closed" } | { status: "unknown" };
+
+export type DuplicateCheckResult =
+  | { status: "none" }
+  | { status: "duplicate"; record: SavedRecord }
+  | { status: "unverified"; record: SavedRecord };
 
 export type TaskLivenessFields = {
   checked?: boolean | null;
-  is_completed?: boolean | null;
   completed_at?: string | null;
   is_deleted?: boolean | null;
 };
@@ -68,36 +74,36 @@ export type TaskLivenessFields = {
 export const SKIP_EMPTY: SkipAction = {
   kind: "skip",
   code: "empty",
-  title: "Clipboard Empty",
+  title: "Clipboard empty",
   message: "Nothing to save to Todoist.",
 };
 
 export const SKIP_FILE: SkipAction = {
   kind: "skip",
   code: "file",
-  title: "Cannot Save Clipboard",
+  title: "Cannot save clipboard",
   message: "Copied file skipped. Copy text or a link instead.",
 };
 
 export const SKIP_UNSUPPORTED: SkipAction = {
   kind: "skip",
   code: "unsupported",
-  title: "Cannot Save Clipboard",
+  title: "Cannot save clipboard",
   message: "Clipboard does not contain savable text. Copy text or a link instead.",
 };
 
 export const SKIP_NO_SELECTION: SkipAction = {
   kind: "skip",
   code: "no_selection",
-  title: "No Text Selected",
+  title: "No text selected",
   message: "Select some text and try again.",
 };
 
-export const SKIP_ACCESSIBILITY: SkipAction = {
+export const SKIP_PERMISSION: SkipAction = {
   kind: "skip",
-  code: "accessibility",
-  title: "Accessibility Permission Required",
-  message: "Grant Raycast Accessibility permission to capture selected text.",
+  code: "permission",
+  title: "Permission required",
+  message: "Grant Raycast permission to read selected text from the active app.",
 };
 
 export function collapseWhitespace(text: string): string {
@@ -108,13 +114,62 @@ export function splitLines(text: string): string[] {
   return text.split(LINE_SPLIT_RE);
 }
 
+/**
+ * Slices up to `maxUnits` UTF-16 code units without leaving a trailing lone high surrogate.
+ */
+function safeSlice(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) {
+    return "";
+  }
+  if (text.length <= maxUnits) {
+    return text;
+  }
+  const lastCode = text.charCodeAt(maxUnits - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    return text.slice(0, maxUnits - 1);
+  }
+  return text.slice(0, maxUnits);
+}
+
 export function isSupportedLink(text: string): boolean {
+  if (!text || /\s/.test(text)) {
+    return false;
+  }
+
   const lower = text.toLowerCase();
-  return LINK_SCHEMES.some((scheme) => lower.startsWith(scheme)) && !/\s/.test(text);
+  if (lower.startsWith("mailto:")) {
+    return text.length > "mailto:".length;
+  }
+
+  if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+    return false;
+  }
+
+  try {
+    const parsed = new URL(text);
+    return parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeUrlForComparison(url: string): string {
+  const lower = url.toLowerCase();
+  if (lower.startsWith("mailto:")) {
+    return `mailto:${url.slice("mailto:".length).trim().toLowerCase()}`;
+  }
+
+  try {
+    const parsed = new URL(url);
+    const pathname = parsed.pathname === "/" ? "" : parsed.pathname;
+    return `${parsed.protocol}//${parsed.host.toLowerCase()}${pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return url;
+  }
 }
 
 export function escapeLinkText(text: string): string {
-  return text.replace(/\[/g, "\\[").replace(/\]/g, "\\]");
+  return text.replace(/\\/g, "\\\\").replace(/\[/g, "\\[").replace(/\]/g, "\\]");
 }
 
 export function escapeLinkUrl(url: string): string {
@@ -127,7 +182,7 @@ export function shorten(text: string, limit: number): string {
   }
 
   const space = text.lastIndexOf(" ", limit);
-  const head = space > Math.floor(limit / 2) ? text.slice(0, space) : text.slice(0, limit);
+  const head = space > Math.floor(limit / 2) ? text.slice(0, space) : safeSlice(text, limit);
   return head.trimEnd() + ELLIPSIS;
 }
 
@@ -136,7 +191,7 @@ export function capDescription(text: string): string {
     return text;
   }
 
-  return text.slice(0, DESCRIPTION_MAX_CHARS - TRUNCATED_SUFFIX.length).trimEnd() + TRUNCATED_SUFFIX;
+  return safeSlice(text, DESCRIPTION_MAX_CHARS - TRUNCATED_SUFFIX.length).trimEnd() + TRUNCATED_SUFFIX;
 }
 
 export function fitsQuickAdd(text: string): boolean {
@@ -145,20 +200,30 @@ export function fitsQuickAdd(text: string): boolean {
 
 export function usableTitle(rawTitle: string | null | undefined, url: string): string | undefined {
   const title = collapseWhitespace(rawTitle ?? "");
-  return title && title !== url ? title : undefined;
+  return title && normalizeUrlForComparison(title) !== normalizeUrlForComparison(url) ? title : undefined;
 }
 
 export function linkTask(url: string, title?: string): StructuredTaskAction {
-  const candidates: string[] = [];
-  if (title) {
-    candidates.push(`[${escapeLinkText(title)}](${escapeLinkUrl(url)})`);
-  }
-  candidates.push(url);
+  const escapedUrl = escapeLinkUrl(url);
 
-  for (const content of candidates) {
-    if (content.length <= CONTENT_MAX_CHARS) {
-      return { kind: "structuredTask", content };
+  if (title) {
+    const fullMarkdown = `[${escapeLinkText(title)}](${escapedUrl})`;
+    if (fullMarkdown.length <= CONTENT_MAX_CHARS) {
+      return { kind: "structuredTask", content: fullMarkdown };
     }
+
+    // Try shortening a long title before falling back to the bare URL.
+    const availableForTitle = Math.min(TITLE_MAX_CHARS, CONTENT_MAX_CHARS - escapedUrl.length - 4 - ELLIPSIS.length);
+    if (availableForTitle >= MIN_SHORTENED_LINK_TITLE_CHARS) {
+      const shortenedMarkdown = `[${escapeLinkText(shorten(title, availableForTitle))}](${escapedUrl})`;
+      if (shortenedMarkdown.length <= CONTENT_MAX_CHARS) {
+        return { kind: "structuredTask", content: shortenedMarkdown };
+      }
+    }
+  }
+
+  if (url.length <= CONTENT_MAX_CHARS) {
+    return { kind: "structuredTask", content: url };
   }
 
   return {
@@ -170,7 +235,8 @@ export function linkTask(url: string, title?: string): StructuredTaskAction {
 }
 
 export function textTask(text: string): StructuredTaskAction {
-  const [firstLine, ...rest] = splitLines(text);
+  const lines = splitLines(text);
+  const [firstLine, ...rest] = lines;
   const title = collapseWhitespace(firstLine);
 
   let content: string;
@@ -182,7 +248,7 @@ export function textTask(text: string): StructuredTaskAction {
     description = firstNonBlankIdx === -1 ? "" : rest.slice(firstNonBlankIdx).join("\n").trimEnd();
   } else {
     content = shorten(title, TITLE_MAX_CHARS);
-    description = text;
+    description = lines.join("\n").trimEnd();
   }
 
   if (!description) {
@@ -203,7 +269,7 @@ export function classifyText(text: string): SaveAction {
   }
 
   if (fitsQuickAdd(text)) {
-    return { kind: "quickAdd", text, content: text };
+    return { kind: "quickAdd", text };
   }
 
   return textTask(text);
@@ -219,22 +285,44 @@ function safeDecodeURIComponent(value: string): string {
 
 function normalizeFilePath(file: string): string {
   let normalized = file.trim();
-  if (normalized.toLowerCase().startsWith("file://")) {
-    normalized = normalized.slice("file://".length);
-    if (normalized.toLowerCase().startsWith("localhost/")) {
-      normalized = normalized.slice("localhost".length);
+  const isFileUri = normalized.toLowerCase().startsWith("file://");
+
+  if (isFileUri) {
+    const rest = normalized.slice("file://".length);
+    if (rest.startsWith("/")) {
+      normalized = rest;
+    } else if (rest.toLowerCase().startsWith("localhost/")) {
+      normalized = rest.slice("localhost".length);
+    } else {
+      // Preserve Windows UNC authority: file://server/share/doc.pdf -> //server/share/doc.pdf
+      normalized = `//${rest}`;
     }
+
+    normalized = safeDecodeURIComponent(normalized);
+
     // Strip leading slash before Windows drive letters like /C:/path
     if (/^\/[A-Za-z]:[\\/]/.test(normalized)) {
       normalized = normalized.slice(1);
     }
   }
-  return safeDecodeURIComponent(normalized);
+
+  normalized = normalized.replace(/\\/g, "/");
+
+  // Normalize Windows drive letter casing (c:/... -> C:/...)
+  if (/^[a-z]:\//.test(normalized)) {
+    normalized = normalized[0].toUpperCase() + normalized.slice(1);
+  }
+
+  return normalized;
 }
 
-function extractFileName(filePath: string): string {
-  const parts = filePath.split(/[\\/]/).filter(Boolean);
+function extractFileName(normalizedPath: string): string {
+  const parts = normalizedPath.split("/").filter(Boolean);
   return parts[parts.length - 1] ?? "";
+}
+
+function looksLikeAbsolutePath(value: string): boolean {
+  return value.startsWith("/") || /^[A-Za-z]:\//.test(value);
 }
 
 function isFileWithoutUserText(input: ClipboardInput): boolean {
@@ -248,33 +336,40 @@ function isFileWithoutUserText(input: ClipboardInput): boolean {
     return true;
   }
 
-  const normalizedPath = normalizeFilePath(rawFile);
-  const fileName = extractFileName(normalizedPath);
+  const normalizedFile = normalizeFilePath(rawFile);
+  const normalizedText = normalizeFilePath(text);
+  const fileName = extractFileName(normalizedFile);
 
-  if (text === rawFile || text === normalizedPath) {
+  if (text === rawFile || normalizedText === normalizedFile) {
     return true;
   }
 
-  if (!fileName) {
-    return false;
-  }
-
-  if (text === fileName) {
+  if (fileName && text === fileName) {
     return true;
   }
 
-  // Finder/Explorer may copy multiple files with newline-separated filenames where `file` is the first item.
+  // Finder/Explorer may copy multiple files as newline-separated filenames or full paths where `file` is the first item.
   const lines = splitLines(text)
     .map((line) => line.trim())
     .filter(Boolean);
+  if (lines.length <= 1) {
+    return false;
+  }
+
+  const normalizedLines = lines.map(normalizeFilePath);
+  if (normalizedLines[0] === normalizedFile && normalizedLines.every(looksLikeAbsolutePath)) {
+    return true;
+  }
+
   return (
-    lines.length > 1 && lines[0] === fileName && lines.every((line) => !line.includes("/") && !line.includes("\\"))
+    fileName.length > 0 && lines[0] === fileName && lines.every((line) => !line.includes("/") && !line.includes("\\"))
   );
 }
 
 function decodeHtmlEntities(text: string): string {
-  return text.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);/g, (entity, body: string) => {
-    switch (body) {
+  return text.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (entity, body: string) => {
+    const lower = body.toLowerCase();
+    switch (lower) {
       case "amp":
         return "&";
       case "lt":
@@ -288,14 +383,14 @@ function decodeHtmlEntities(text: string): string {
       case "nbsp":
         return " ";
       default:
-        if (body.startsWith("#x") || body.startsWith("#X")) {
-          const codePoint = Number.parseInt(body.slice(2), 16);
+        if (lower.startsWith("#x")) {
+          const codePoint = Number.parseInt(lower.slice(2), 16);
           return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
             ? String.fromCodePoint(codePoint)
             : entity;
         }
-        if (body.startsWith("#")) {
-          const codePoint = Number.parseInt(body.slice(1), 10);
+        if (lower.startsWith("#")) {
+          const codePoint = Number.parseInt(lower.slice(1), 10);
           return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
             ? String.fromCodePoint(codePoint)
             : entity;
@@ -303,6 +398,81 @@ function decodeHtmlEntities(text: string): string {
         return entity;
     }
   });
+}
+
+function extractHtmlAttribute(attrs: string, targetName: string): string | undefined {
+  const lowerTarget = targetName.toLowerCase();
+  let i = 0;
+
+  while (i < attrs.length) {
+    while (i < attrs.length && /\s/.test(attrs[i])) {
+      i += 1;
+    }
+    if (i >= attrs.length) {
+      break;
+    }
+
+    const nameStart = i;
+    while (i < attrs.length && !/[\s=/>]/.test(attrs[i])) {
+      i += 1;
+    }
+    const name = attrs.slice(nameStart, i).toLowerCase();
+
+    while (i < attrs.length && /\s/.test(attrs[i])) {
+      i += 1;
+    }
+
+    let value: string | undefined;
+    if (attrs[i] === "=") {
+      i += 1;
+      while (i < attrs.length && /\s/.test(attrs[i])) {
+        i += 1;
+      }
+      const quote = attrs[i];
+      if (quote === '"' || quote === "'") {
+        i += 1;
+        const valStart = i;
+        while (i < attrs.length && attrs[i] !== quote) {
+          i += 1;
+        }
+        value = attrs.slice(valStart, i);
+        if (attrs[i] === quote) {
+          i += 1;
+        }
+      } else {
+        const valStart = i;
+        while (i < attrs.length && !/[\s>]/.test(attrs[i])) {
+          i += 1;
+        }
+        value = attrs.slice(valStart, i);
+      }
+    } else if (i === nameStart) {
+      i += 1;
+    }
+
+    if (name === lowerTarget && value !== undefined) {
+      return value;
+    }
+  }
+
+  return undefined;
+}
+
+function findOpeningTagEnd(html: string, startIndex: number): number {
+  let quote: '"' | "'" | undefined;
+  for (let i = startIndex; i < html.length; i++) {
+    const ch = html[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = undefined;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ">") {
+      return i;
+    }
+  }
+  return -1;
 }
 
 export function extractSingleHtmlLink(html: string | null | undefined): { href: string; title: string } | undefined {
@@ -318,24 +488,31 @@ export function extractSingleHtmlLink(html: string | null | undefined): { href: 
     .replace(/<\/?(html|body|meta)\b[^>]*>/gi, "")
     .trim();
 
-  // Unwrap a single outer span/p/div if present
-  const wrapperMatch = /^<(span|p|div)\b[^>]*>([\s\S]*?)<\/\1>$/i.exec(body);
-  if (wrapperMatch) {
+  // Unwrap up to 5 nested inline/block formatting wrappers around a single anchor.
+  for (let depth = 0; depth < 5; depth++) {
+    const wrapperMatch = /^<(span|p|div|b|strong|i|em|u|li|h[1-6])\b[^>]*>([\s\S]*?)<\/\1>$/i.exec(body);
+    if (!wrapperMatch) {
+      break;
+    }
     body = wrapperMatch[2].trim();
   }
 
-  const anchorMatch = /^<a\b([^>]*)>([\s\S]*?)<\/a>$/i.exec(body);
-  if (!anchorMatch) {
+  if (!/^<a(?:\s|>)/i.test(body) || !/<\/a>$/i.test(body)) {
     return undefined;
   }
 
-  const [, attrs, innerHtml] = anchorMatch;
+  const openTagEnd = findOpeningTagEnd(body, 2);
+  if (openTagEnd === -1) {
+    return undefined;
+  }
+
+  const attrs = body.slice(2, openTagEnd);
+  const innerHtml = body.slice(openTagEnd + 1, body.length - 4);
   if (/<a\b/i.test(innerHtml)) {
     return undefined;
   }
 
-  const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(attrs);
-  const rawHref = hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3];
+  const rawHref = extractHtmlAttribute(attrs, "href");
   if (!rawHref) {
     return undefined;
   }
@@ -345,7 +522,9 @@ export function extractSingleHtmlLink(html: string | null | undefined): { href: 
     return undefined;
   }
 
-  const plainInnerText = collapseWhitespace(decodeHtmlEntities(innerHtml.replace(/<[^>]+>/g, " ")));
+  const plainInnerText = collapseWhitespace(
+    decodeHtmlEntities(innerHtml.replace(BLOCK_TAG_RE, " ").replace(/<[^>]+>/g, "")),
+  );
   return { href, title: plainInnerText };
 }
 
@@ -358,7 +537,10 @@ export function classifyClipboard(input: ClipboardInput): CaptureAction {
   const htmlLink = extractSingleHtmlLink(input.html);
 
   if (text && isSupportedLink(text)) {
-    const title = htmlLink && htmlLink.href === text ? usableTitle(htmlLink.title, text) : undefined;
+    const title =
+      htmlLink && normalizeUrlForComparison(htmlLink.href) === normalizeUrlForComparison(text)
+        ? usableTitle(htmlLink.title, text)
+        : undefined;
     return linkTask(text, title);
   }
 
@@ -370,6 +552,10 @@ export function classifyClipboard(input: ClipboardInput): CaptureAction {
       return SKIP_UNSUPPORTED;
     }
     return SKIP_EMPTY;
+  }
+
+  if (htmlLink && htmlLink.title && collapseWhitespace(text) === htmlLink.title) {
+    return linkTask(htmlLink.href, usableTitle(htmlLink.title, htmlLink.href));
   }
 
   return classifyText(text);
@@ -384,12 +570,15 @@ export function classifySelectedText(rawText: string | null | undefined): Captur
   return classifyText(text);
 }
 
-export function classifySelectionError(error: unknown): SkipAction {
+export function classifySelectionError(error: unknown): SkipAction | undefined {
   const message = error instanceof Error ? error.message : String(error ?? "");
   if (/accessibility|permission|not trusted/i.test(message)) {
-    return SKIP_ACCESSIBILITY;
+    return SKIP_PERMISSION;
   }
-  return SKIP_NO_SELECTION;
+  if (/unable to get selected text|no text selected|no selection|frontmost application/i.test(message)) {
+    return SKIP_NO_SELECTION;
+  }
+  return undefined;
 }
 
 export function actionFingerprint(action: SaveAction): string {
@@ -469,43 +658,53 @@ export async function findDuplicate(
     checkTaskLiveness: (taskId: string) => Promise<TaskLiveness>;
     debounceMs?: number;
   },
-): Promise<{ duplicate?: SavedRecord; history: SavedRecord[]; historyChanged: boolean }> {
+): Promise<DuplicateCheckResult> {
   const debounceMs = options.debounceMs ?? DEBOUNCE_MS;
   const fingerprint = actionFingerprint(action);
   const existing = history.find((record) => record.fingerprint === fingerprint);
 
   if (!existing) {
-    return { duplicate: undefined, history, historyChanged: false };
+    return { status: "none" };
   }
 
   const ageMs = options.now - existing.savedAt;
   if (ageMs >= 0 && ageMs < debounceMs) {
-    return { duplicate: existing, history, historyChanged: false };
+    return { status: "duplicate", record: existing };
   }
 
-  const status = await options.checkTaskLiveness(existing.taskId);
-  if (status === "closed") {
-    return {
-      duplicate: undefined,
-      history: history.filter((record) => record !== existing),
-      historyChanged: true,
-    };
+  const liveness = await options.checkTaskLiveness(existing.taskId);
+  if (liveness.status === "closed") {
+    return { status: "none" };
   }
 
-  return { duplicate: existing, history, historyChanged: false };
+  if (liveness.status === "unknown") {
+    return { status: "unverified", record: existing };
+  }
+
+  const record = liveness.content ? { ...existing, content: liveness.content } : existing;
+  return { status: "duplicate", record };
 }
 
 export function isTaskClosed(task: TaskLivenessFields): boolean {
-  return Boolean(task.checked || task.is_completed || task.completed_at || task.is_deleted);
+  return Boolean(task.checked || task.completed_at || task.is_deleted);
 }
 
-export function isNotFoundError(error: unknown): boolean {
+export function getHttpStatus(error: unknown): number | undefined {
   if (typeof error !== "object" || error === null) {
-    return false;
+    return undefined;
   }
 
   const maybeError = error as { response?: { status?: number }; status?: number };
-  return maybeError.response?.status === 404 || maybeError.status === 404;
+  return maybeError.response?.status ?? maybeError.status;
+}
+
+export function isClosedTaskError(error: unknown): boolean {
+  const status = getHttpStatus(error);
+  return status === 400 || status === 403 || status === 404 || status === 410;
+}
+
+export function isUnauthorizedError(error: unknown): boolean {
+  return getHttpStatus(error) === 401;
 }
 
 export function formatDueLabel(
@@ -519,7 +718,102 @@ export function formatDueLabel(
   return typeof label === "string" && label.trim().length > 0 ? label.trim() : undefined;
 }
 
-export function formatCreatedMessage(record: Pick<SavedRecord, "content" | "due">, action: SaveAction): string {
-  const suffix = record.due ? `Due: ${record.due}` : action.kind === "structuredTask" ? action.subtitleHint : undefined;
-  return suffix ? `${record.content} (${suffix})` : record.content;
+export function formatCreatedMessage(displayContent: string, due: string | undefined, action: SaveAction): string {
+  const suffix = due ? `Due: ${due}` : action.kind === "structuredTask" ? action.subtitleHint : undefined;
+  return suffix ? `${displayContent} (${suffix})` : displayContent;
+}
+
+const LOCK_BYPASS_TOKEN = "__bypass__";
+
+function tryCreateExclusiveFile(lockPath: string, token: string): string {
+  const fd = fs.openSync(lockPath, "wx");
+  try {
+    fs.writeSync(fd, token, 0, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  return token;
+}
+
+/**
+ * Atomically acquires an exclusive lock file across Raycast command processes.
+ * Returns a unique ownership token (required by `releaseLockFile`), or `null` if locked.
+ * Reclaims locks older than `ttlMs`. Falls open on unexpected filesystem errors.
+ */
+export function tryAcquireLockFile(lockPath: string, ttlMs: number, now = Date.now()): string | null {
+  const token = crypto.randomUUID();
+
+  try {
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    return tryCreateExclusiveFile(lockPath, token);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") {
+      return LOCK_BYPASS_TOKEN;
+    }
+
+    try {
+      const stat = fs.statSync(lockPath);
+      if (now - stat.mtimeMs < ttlMs) {
+        return null;
+      }
+      const stalePath = `${lockPath}.stale-${token}`;
+      fs.renameSync(lockPath, stalePath);
+      fs.unlinkSync(stalePath);
+    } catch {
+      return null;
+    }
+
+    try {
+      return tryCreateExclusiveFile(lockPath, token);
+    } catch {
+      return null;
+    }
+  }
+}
+
+export function releaseLockFile(lockPath: string, token: string): void {
+  if (token === LOCK_BYPASS_TOKEN) {
+    return;
+  }
+
+  try {
+    const current = fs.readFileSync(lockPath, "utf8");
+    if (current === token) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {
+    // Ignore missing or already-cleaned lock files.
+  }
+}
+
+/**
+ * Serializes short read-modify-write operations across processes via an exclusive lock file.
+ * Returns `false` without running `fn` if the lock cannot be acquired before `maxWaitMs`.
+ */
+export async function withSerializedLock(
+  lockPath: string,
+  fn: () => Promise<void>,
+  options?: { ttlMs?: number; maxWaitMs?: number; pollMs?: number },
+): Promise<boolean> {
+  const ttlMs = options?.ttlMs ?? 5_000;
+  const maxWaitMs = options?.maxWaitMs ?? 2_000;
+  const pollMs = options?.pollMs ?? 15;
+  const deadline = Date.now() + maxWaitMs;
+
+  let token = tryAcquireLockFile(lockPath, ttlMs);
+  while (!token && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    token = tryAcquireLockFile(lockPath, ttlMs);
+  }
+
+  if (!token) {
+    return false;
+  }
+
+  try {
+    await fn();
+    return true;
+  } finally {
+    releaseLockFile(lockPath, token);
+  }
 }

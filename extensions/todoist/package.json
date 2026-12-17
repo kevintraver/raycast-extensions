@@ -236,7 +236,7 @@
           "type": "checkbox",
           "label": "Close window immediately",
           "description": "When enabled, the Raycast window is closed immediately, allowing you to carry on with other work.",
-          "default": false,
+          "default": true,
           "required": false
         },
         {
@@ -254,8 +254,7 @@
         "save",
         "add",
         "quick add",
-        "task",
-        "reminder"
+        "task"
       ]
     },
     {
@@ -270,7 +269,7 @@
           "type": "checkbox",
           "label": "Close window immediately",
           "description": "When enabled, the Raycast window is closed immediately, allowing you to carry on with other work.",
-          "default": false,
+          "default": true,
           "required": false
         },
         {
@@ -289,8 +288,7 @@
         "save",
         "add",
         "quick add",
-        "task",
-        "reminder"
+        "task"
       ]
     },
     {

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
+import fs, { existsSync } from "node:fs";
+import os from "node:os";
+import path, { resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
@@ -10,11 +12,28 @@ let cachedModule: typeof QuickCaptureModule | undefined;
 
 async function loadQuickCapture(): Promise<typeof QuickCaptureModule> {
   if (!cachedModule) {
-    cachedModule = (await import(
-      pathToFileURL(resolve("src/helpers/quickCapture.ts")).href
-    )) as typeof QuickCaptureModule;
+    const candidate = resolve("src/helpers/quickCapture.ts");
+    const modulePath = existsSync(candidate) ? candidate : resolve("extensions/todoist/src/helpers/quickCapture.ts");
+    cachedModule = (await import(pathToFileURL(modulePath).href)) as typeof QuickCaptureModule;
   }
   return cachedModule;
+}
+
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+      } else {
+        return true;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
 }
 
 test("skips empty or whitespace-only clipboard", async () => {
@@ -24,15 +43,38 @@ test("skips empty or whitespace-only clipboard", async () => {
   assert.deepEqual(classifyClipboard({}), SKIP_EMPTY);
 });
 
-test("skips copied files without user text on macOS and Windows", async () => {
+test("skips copied files without user text on macOS, Windows, and UNC shares", async () => {
   const { classifyClipboard, SKIP_FILE } = await loadQuickCapture();
-  assert.deepEqual(classifyClipboard({ text: "", file: "/Users/kevin/Desktop/report.pdf" }), SKIP_FILE);
+  assert.deepEqual(classifyClipboard({ text: "", file: "/Users/alex/Desktop/report.pdf" }), SKIP_FILE);
   assert.deepEqual(
-    classifyClipboard({ text: "My Report.pdf", file: "file:///Users/kevin/Desktop/My%20Report.pdf" }),
+    classifyClipboard({ text: "My Report.pdf", file: "file:///Users/alex/Desktop/My%20Report.pdf" }),
     SKIP_FILE,
   );
-  assert.deepEqual(classifyClipboard({ text: "report.pdf", file: "C:\\Users\\kevin\\Desktop\\report.pdf" }), SKIP_FILE);
+  assert.deepEqual(
+    classifyClipboard({ text: "My%20Literal.pdf", file: "/Users/alex/Desktop/My%20Literal.pdf" }),
+    SKIP_FILE,
+  );
+  assert.deepEqual(
+    classifyClipboard({
+      text: "file:///Users/alex/Desktop/My%20Report.pdf",
+      file: "/Users/alex/Desktop/My Report.pdf",
+    }),
+    SKIP_FILE,
+  );
+  assert.deepEqual(
+    classifyClipboard({
+      text: "C:\\Users\\alex\\Desktop\\report.pdf",
+      file: "file:///c%3A/Users/alex/Desktop/report.pdf",
+    }),
+    SKIP_FILE,
+  );
+  assert.deepEqual(
+    classifyClipboard({ text: "\\\\server\\share\\invoice.pdf", file: "file://server/share/invoice.pdf" }),
+    SKIP_FILE,
+  );
+  assert.deepEqual(classifyClipboard({ text: "report.pdf", file: "C:\\Users\\alex\\Desktop\\report.pdf" }), SKIP_FILE);
   assert.deepEqual(classifyClipboard({ text: "a.pdf\nb.pdf", file: "file:///tmp/a.pdf" }), SKIP_FILE);
+  assert.deepEqual(classifyClipboard({ text: "/tmp/a.pdf\n/tmp/b.pdf", file: "file:///tmp/a.pdf" }), SKIP_FILE);
 });
 
 test("keeps unrelated user text when a file field is also present", async () => {
@@ -44,7 +86,6 @@ test("keeps unrelated user text when a file field is also present", async () => 
   assert.deepEqual(action, {
     kind: "quickAdd",
     text: "Review Q4 budget tomorrow #Work",
-    content: "Review Q4 budget tomorrow #Work",
   });
 });
 
@@ -54,8 +95,7 @@ test("skips unsupported non-text HTML clipboard like copied images", async () =>
 });
 
 test("handles empty selection and selection error classification", async () => {
-  const { classifySelectedText, classifySelectionError, SKIP_ACCESSIBILITY, SKIP_NO_SELECTION } =
-    await loadQuickCapture();
+  const { classifySelectedText, classifySelectionError, SKIP_NO_SELECTION, SKIP_PERMISSION } = await loadQuickCapture();
   assert.deepEqual(classifySelectedText(""), SKIP_NO_SELECTION);
   assert.deepEqual(classifySelectedText("   \n  "), SKIP_NO_SELECTION);
   assert.deepEqual(classifySelectedText(undefined), SKIP_NO_SELECTION);
@@ -66,65 +106,75 @@ test("handles empty selection and selection error classification", async () => {
   );
   assert.deepEqual(
     classifySelectionError(new Error("Accessibility permission is required to read selected text")),
-    SKIP_ACCESSIBILITY,
+    SKIP_PERMISSION,
   );
+  assert.equal(classifySelectionError(new Error("IPC transport disconnected")), undefined);
 });
 
 test("routes short single-line non-URL text to Quick Add preserving casing and punctuation", async () => {
   const { classifyClipboard, classifySelectedText, QUICK_ADD_MAX_CHARS } = await loadQuickCapture();
   const input = "  Email Dr. O'Neill @urgent #Work tomorrow 9am p1!  \n";
-  const action = classifyClipboard({ text: input });
-  assert.deepEqual(action, {
+  assert.deepEqual(classifyClipboard({ text: input }), {
     kind: "quickAdd",
     text: "Email Dr. O'Neill @urgent #Work tomorrow 9am p1!",
-    content: "Email Dr. O'Neill @urgent #Work tomorrow 9am p1!",
   });
 
-  const exactLimit = "a".repeat(QUICK_ADD_MAX_CHARS);
-  assert.equal(classifySelectedText(exactLimit).kind, "quickAdd");
-
-  const overLimit = "a".repeat(QUICK_ADD_MAX_CHARS + 1);
-  assert.equal(classifySelectedText(overLimit).kind, "structuredTask");
+  assert.equal(classifySelectedText("a".repeat(QUICK_ADD_MAX_CHARS)).kind, "quickAdd");
+  assert.equal(classifySelectedText("a".repeat(QUICK_ADD_MAX_CHARS + 1)).kind, "structuredTask");
 });
 
-test("routes bare URLs to structuredTask so @handles and #anchors are not mangled", async () => {
-  const { classifySelectedText } = await loadQuickCapture();
+test("routes valid bare URLs to structuredTask and rejects empty-target URLs", async () => {
+  const { classifySelectedText, isSupportedLink } = await loadQuickCapture();
   for (const url of [
     "https://x.com/@alice/status/123#section-2",
     "HTTP://example.com/path?a=1&b=2",
     "mailto:alice@example.com",
   ]) {
-    const action = classifySelectedText(url);
-    assert.deepEqual(action, { kind: "structuredTask", content: url }, url);
+    assert.deepEqual(classifySelectedText(url), { kind: "structuredTask", content: url }, url);
+  }
+
+  for (const invalid of ["https://", "http://", "mailto:", "https://example.com read later"]) {
+    assert.equal(isSupportedLink(invalid), false, invalid);
   }
 });
 
-test("routes URL with trailing commentary to Quick Add", async () => {
+test("formats Markdown links from rich-text and URL clipboard HTML safely", async () => {
   const { classifyClipboard } = await loadQuickCapture();
-  const text = "https://example.com/docs read tomorrow #Dev";
-  assert.deepEqual(classifyClipboard({ text }), {
-    kind: "quickAdd",
-    text,
-    content: text,
-  });
-});
 
-test("formats Markdown links from matching clipboard HTML and escapes special characters", async () => {
-  const { classifyClipboard, escapeLinkText, escapeLinkUrl } = await loadQuickCapture();
-  assert.equal(escapeLinkText("RFC [123] (draft)"), "RFC \\[123\\] (draft)");
-  assert.equal(escapeLinkUrl("https://en.wikipedia.org/wiki/Foo_(bar)"), "https://en.wikipedia.org/wiki/Foo_%28bar%29");
-
+  // Quote-aware opening tag and href parsing ignore > and href= inside other attributes and data-href
   const url = "https://en.wikipedia.org/wiki/Foo_(bar)";
-  const html = `<!--StartFragment--><a href="https://en.wikipedia.org/wiki/Foo_(bar)">Foo [Bar] &amp; Baz</a><!--EndFragment-->`;
-  const action = classifyClipboard({ text: url, html });
-
-  assert.deepEqual(action, {
+  const html = `<!--StartFragment--><a title='a > b, href="https://wrong.test"' data-href="https://wrong.test" href="https://en.wikipedia.org/wiki/Foo_(bar)">Foo [Bar] &#x26; Baz\\</a><!--EndFragment-->`;
+  assert.deepEqual(classifyClipboard({ text: url, html }), {
     kind: "structuredTask",
-    content: "[Foo \\[Bar\\] & Baz](https://en.wikipedia.org/wiki/Foo_%28bar%29)",
+    content: "[Foo \\[Bar\\] & Baz\\\\](https://en.wikipedia.org/wiki/Foo_%28bar%29)",
   });
+
+  // Rich-text hyperlink with inline tags preserves adjacent text without artificial spaces
+  assert.deepEqual(
+    classifyClipboard({
+      text: "Fix Raycast: bar",
+      html: '<span><a href="https://example.com/releases">Fix <b>Ray</b><code>cast</code>: bar</a></span>',
+    }),
+    {
+      kind: "structuredTask",
+      content: "[Fix Raycast: bar](https://example.com/releases)",
+    },
+  );
+
+  // Browser URL copy with trailing-slash / host-casing differences still keeps page title
+  assert.deepEqual(
+    classifyClipboard({
+      text: "https://Example.com",
+      html: '<a href="https://example.com/">Example Home</a>',
+    }),
+    {
+      kind: "structuredTask",
+      content: "[Example Home](https://Example.com)",
+    },
+  );
 });
 
-test("extracts HTML-only link when plain text is empty and ignores multi-link HTML", async () => {
+test("extracts HTML-only link when plain text is empty and ignores multi-link or mismatched HTML", async () => {
   const { classifyClipboard, extractSingleHtmlLink } = await loadQuickCapture();
   assert.deepEqual(
     classifyClipboard({
@@ -150,19 +200,25 @@ test("extracts HTML-only link when plain text is empty and ignores multi-link HT
   );
 });
 
-test("handles long URLs and Markdown links exceeding Todoist content limit", async () => {
+test("shortens long link titles before falling back to bare URL or description", async () => {
   const { CONTENT_MAX_CHARS, DESCRIPTION_SUBTITLE, linkTask, TITLE_MAX_CHARS } = await loadQuickCapture();
-  const longUrl = "https://example.com/" + "x".repeat(CONTENT_MAX_CHARS - 25);
-  const longTitle = "A".repeat(80);
-  // Markdown link > 500, bare URL <= 500 -> falls back to bare URL
-  assert.deepEqual(linkTask(longUrl, longTitle), {
+
+  const moderateUrl = "https://example.com/" + "x".repeat(380);
+  const longTitle = "Quarterly planning summary " + "details ".repeat(30);
+  const shortenedLink = linkTask(moderateUrl, longTitle);
+  assert.equal(shortenedLink.description, undefined);
+  assert.ok(shortenedLink.content.startsWith("[Quarterly planning summary"));
+  assert.ok(shortenedLink.content.endsWith(`...](${moderateUrl})`));
+  assert.ok(shortenedLink.content.length <= CONTENT_MAX_CHARS);
+
+  const tightUrl = "https://example.com/" + "x".repeat(CONTENT_MAX_CHARS - 25);
+  assert.deepEqual(linkTask(tightUrl, "Long Title That Cannot Fit"), {
     kind: "structuredTask",
-    content: longUrl,
+    content: tightUrl,
   });
 
   const hugeUrl = "https://example.com/" + "y".repeat(CONTENT_MAX_CHARS + 50);
-  const action = linkTask(hugeUrl, "Release Notes");
-  assert.deepEqual(action, {
+  assert.deepEqual(linkTask(hugeUrl, "Release Notes"), {
     kind: "structuredTask",
     content: "Release Notes",
     description: hugeUrl,
@@ -172,11 +228,19 @@ test("handles long URLs and Markdown links exceeding Todoist content limit", asy
   const untitledHuge = linkTask(hugeUrl);
   assert.equal(untitledHuge.content.length, TITLE_MAX_CHARS + 3);
   assert.equal(untitledHuge.description, hugeUrl);
-  assert.equal(untitledHuge.subtitleHint, DESCRIPTION_SUBTITLE);
 });
 
-test("routes multi-line and long text to structuredTask with clean truncation and description", async () => {
-  const { classifySelectedText, DESCRIPTION_SUBTITLE, TITLE_MAX_CHARS } = await loadQuickCapture();
+test("routes multi-line and long text cleanly, normalizes CRLF, and preserves UTF-16 surrogate pairs", async () => {
+  const {
+    actionFingerprint,
+    capDescription,
+    classifySelectedText,
+    DESCRIPTION_MAX_CHARS,
+    DESCRIPTION_SUBTITLE,
+    TITLE_MAX_CHARS,
+    TRUNCATED_SUFFIX,
+  } = await loadQuickCapture();
+
   const multiLine = "  First   line\r\n\r\n  Second line\r\nThird line   ";
   assert.deepEqual(classifySelectedText(multiLine), {
     kind: "structuredTask",
@@ -186,50 +250,34 @@ test("routes multi-line and long text to structuredTask with clean truncation an
   });
 
   const longFirstLine = Array.from({ length: 30 }, () => "word").join(" ");
-  const withBody = `${longFirstLine}\nSecond paragraph`;
-  const longAction = classifySelectedText(withBody);
-  assert.equal(longAction.kind, "structuredTask");
-  assert.ok(longAction.content.length <= TITLE_MAX_CHARS + 3);
-  assert.ok(longAction.content.endsWith("..."));
-  assert.equal(longAction.description, withBody);
-  assert.equal(longAction.subtitleHint, DESCRIPTION_SUBTITLE);
-});
+  const lfAction = classifySelectedText(`${longFirstLine}\nSecond paragraph`);
+  const crlfAction = classifySelectedText(`${longFirstLine}\r\nSecond paragraph`);
+  assert.equal(lfAction.kind, "structuredTask");
+  assert.equal(crlfAction.kind, "structuredTask");
+  assert.ok(lfAction.content.length <= TITLE_MAX_CHARS + 3);
+  assert.ok(lfAction.content.endsWith("..."));
+  assert.equal(lfAction.description, crlfAction.description);
+  assert.equal(actionFingerprint(lfAction), actionFingerprint(crlfAction));
 
-test("shorten breaks on word boundary when possible and hard-cuts unbroken words", async () => {
-  const { shorten, TITLE_MAX_CHARS } = await loadQuickCapture();
-  const phrase = "alpha beta gamma delta epsilon";
-  assert.equal(shorten(phrase, 20), "alpha beta gamma...");
-  assert.equal(shorten("x".repeat(200), TITLE_MAX_CHARS), "x".repeat(TITLE_MAX_CHARS) + "...");
-});
+  const emojiLine = "a".repeat(TITLE_MAX_CHARS - 1) + "😀" + "b".repeat(40);
+  const emojiAction = classifySelectedText(emojiLine);
+  assert.equal(emojiAction.kind, "structuredTask");
+  assert.equal(hasLoneSurrogate(emojiAction.content), false);
 
-test("capDescription caps descriptions at 16,000 characters with truncated suffix", async () => {
-  const { capDescription, DESCRIPTION_MAX_CHARS, TRUNCATED_SUFFIX } = await loadQuickCapture();
-  const exact = "a".repeat(DESCRIPTION_MAX_CHARS);
-  assert.equal(capDescription(exact), exact);
-
-  const over = "a".repeat(DESCRIPTION_MAX_CHARS + 500);
-  const capped = capDescription(over);
+  const hugeEmoji = "a".repeat(DESCRIPTION_MAX_CHARS - TRUNCATED_SUFFIX.length - 1) + "😀".repeat(20);
+  const capped = capDescription(hugeEmoji);
   assert.ok(capped.length <= DESCRIPTION_MAX_CHARS);
   assert.ok(capped.endsWith(TRUNCATED_SUFFIX));
+  assert.equal(hasLoneSurrogate(capped), false);
 });
 
-test("produces identical canonical fingerprints across clipboard and selection", async () => {
-  const { actionFingerprint, classifyClipboard, classifySelectedText } = await loadQuickCapture();
-  const fromClipboard = classifyClipboard({ text: "  Buy coffee tomorrow  " });
-  const fromSelection = classifySelectedText("Buy coffee tomorrow");
-  assert.equal(fromClipboard.kind, "quickAdd");
-  assert.equal(fromSelection.kind, "quickAdd");
-  assert.equal(actionFingerprint(fromClipboard), actionFingerprint(fromSelection));
-});
-
-test("findDuplicate debounces immediate repeats and checks task liveness for older matches", async () => {
+test("findDuplicate debounces repeats, surfaces live titles, separates unverified, and allows re-adding closed tasks", async () => {
   const { actionFingerprint, classifySelectedText, DEBOUNCE_MS, findDuplicate } = await loadQuickCapture();
   const action = classifySelectedText("Review PR tomorrow");
   assert.equal(action.kind, "quickAdd");
 
-  const fp = actionFingerprint(action);
   const record: SavedRecord = {
-    fingerprint: fp,
+    fingerprint: actionFingerprint(action),
     taskId: "task-123",
     content: "Review PR",
     due: "tomorrow",
@@ -239,7 +287,7 @@ test("findDuplicate debounces immediate repeats and checks task liveness for old
   let livenessChecks = 0;
   const checkOpen = async () => {
     livenessChecks += 1;
-    return "open" as const;
+    return { status: "open" as const, content: "Review PR (renamed)" };
   };
 
   // Within debounce window: short-circuits without calling Todoist
@@ -247,35 +295,32 @@ test("findDuplicate debounces immediate repeats and checks task liveness for old
     now: record.savedAt + DEBOUNCE_MS - 1,
     checkTaskLiveness: checkOpen,
   });
-  assert.equal(debounced.duplicate?.taskId, "task-123");
-  assert.equal(debounced.historyChanged, false);
+  assert.equal(debounced.status, "duplicate");
   assert.equal(livenessChecks, 0);
 
-  // After debounce window, task still open: returns duplicate
+  // After debounce window, task still open: returns duplicate with latest live title
   const stillOpen = await findDuplicate(action, [record], {
     now: record.savedAt + DEBOUNCE_MS + 1_000,
     checkTaskLiveness: checkOpen,
   });
-  assert.equal(stillOpen.duplicate?.taskId, "task-123");
-  assert.equal(stillOpen.historyChanged, false);
+  assert.equal(stillOpen.status, "duplicate");
+  assert.equal(stillOpen.record.content, "Review PR (renamed)");
   assert.equal(livenessChecks, 1);
 
-  // After debounce window, network status unknown: fail-safe keeps duplicate
-  const unknownStatus = await findDuplicate(action, [record], {
+  // Transient failure: unverified (never falsely reported as confirmed duplicate)
+  const unverified = await findDuplicate(action, [record], {
     now: record.savedAt + DEBOUNCE_MS + 2_000,
-    checkTaskLiveness: async () => "unknown",
+    checkTaskLiveness: async () => ({ status: "unknown" }),
   });
-  assert.equal(unknownStatus.duplicate?.taskId, "task-123");
-  assert.equal(unknownStatus.historyChanged, false);
+  assert.equal(unverified.status, "unverified");
+  assert.equal(unverified.record.taskId, "task-123");
 
-  // After debounce window, task completed/deleted: prunes record and allows re-adding
+  // Task completed/deleted: allows re-adding
   const closed = await findDuplicate(action, [record], {
     now: record.savedAt + DEBOUNCE_MS + 3_000,
-    checkTaskLiveness: async () => "closed",
+    checkTaskLiveness: async () => ({ status: "closed" }),
   });
-  assert.equal(closed.duplicate, undefined);
-  assert.equal(closed.historyChanged, true);
-  assert.deepEqual(closed.history, []);
+  assert.equal(closed.status, "none");
 
   // Backward clock jump does not stay stuck in debounce
   let backwardChecked = false;
@@ -283,14 +328,14 @@ test("findDuplicate debounces immediate repeats and checks task liveness for old
     now: record.savedAt - 5_000,
     checkTaskLiveness: async () => {
       backwardChecked = true;
-      return "closed";
+      return { status: "closed" };
     },
   });
   assert.equal(backwardChecked, true);
-  assert.equal(backward.duplicate, undefined);
+  assert.equal(backward.status, "none");
 });
 
-test("parseHistory and recordSavedTask keep bounded valid history newest-first", async () => {
+test("parseHistory and recordSavedTask handle corrupt data and bounded history", async () => {
   const { HISTORY_LIMIT, parseHistory, recordSavedTask } = await loadQuickCapture();
   assert.deepEqual(parseHistory(undefined), []);
   assert.deepEqual(parseHistory("not json"), []);
@@ -320,7 +365,6 @@ test("parseHistory and recordSavedTask keep bounded valid history newest-first",
   assert.equal(history.length, HISTORY_LIMIT);
   assert.equal(history[0].taskId, String(HISTORY_LIMIT + 9));
 
-  // Re-recording an existing fingerprint moves it to front without duplicating
   const updated = recordSavedTask(history, {
     fingerprint: `fp-${HISTORY_LIMIT}`,
     taskId: "replacement",
@@ -332,36 +376,72 @@ test("parseHistory and recordSavedTask keep bounded valid history newest-first",
   assert.equal(updated.filter((r) => r.fingerprint === `fp-${HISTORY_LIMIT}`).length, 1);
 });
 
-test("task liveness helpers and message formatters handle Todoist response shapes", async () => {
-  const { DESCRIPTION_SUBTITLE, formatCreatedMessage, formatDueLabel, isNotFoundError, isTaskClosed } =
-    await loadQuickCapture();
+test("atomic file locks prevent concurrent capture races, reclaim stale locks, and serialize updates", async () => {
+  const { releaseLockFile, tryAcquireLockFile, withSerializedLock } = await loadQuickCapture();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "todoist-capture-lock-"));
+
+  try {
+    const captureLock = path.join(dir, "capture.lock");
+    const firstToken = tryAcquireLockFile(captureLock, 30_000);
+    assert.ok(firstToken);
+    assert.equal(tryAcquireLockFile(captureLock, 30_000), null);
+
+    // Stale lock (older than ttl) is reclaimed by a new owner, and the stale owner cannot delete the successor's lock
+    const secondToken = tryAcquireLockFile(captureLock, 1_000, Date.now() + 5_000);
+    assert.ok(secondToken);
+    assert.notEqual(secondToken, firstToken);
+    releaseLockFile(captureLock, firstToken);
+    assert.equal(tryAcquireLockFile(captureLock, 30_000), null);
+    releaseLockFile(captureLock, secondToken);
+    const thirdToken = tryAcquireLockFile(captureLock, 30_000);
+    assert.ok(thirdToken);
+    releaseLockFile(captureLock, thirdToken);
+
+    // Serialized lock prevents lost updates across concurrent async read-modify-write ops
+    const historyLock = path.join(dir, "history.lock");
+    const state: string[] = [];
+    await Promise.all(
+      ["first", "second", "third"].map((item) =>
+        withSerializedLock(historyLock, async () => {
+          const snapshot = [...state];
+          await new Promise((r) => setTimeout(r, 20));
+          state.length = 0;
+          state.push(...snapshot, item);
+        }),
+      ),
+    );
+    assert.equal(state.length, 3);
+    assert.deepEqual(new Set(state), new Set(["first", "second", "third"]));
+
+    // Timed-out serialized lock does not run the critical section concurrently
+    const heldToken = tryAcquireLockFile(historyLock, 30_000);
+    assert.ok(heldToken);
+    let ranWithoutLock = false;
+    const acquired = await withSerializedLock(
+      historyLock,
+      async () => {
+        ranWithoutLock = true;
+      },
+      { maxWaitMs: 30, pollMs: 10 },
+    );
+    assert.equal(acquired, false);
+    assert.equal(ranWithoutLock, false);
+    releaseLockFile(historyLock, heldToken);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("task liveness and HTTP status classification distinguish 401 from 403/404", async () => {
+  const { isClosedTaskError, isTaskClosed, isUnauthorizedError } = await loadQuickCapture();
   assert.equal(isTaskClosed({ checked: false, completed_at: null, is_deleted: false }), false);
   assert.equal(isTaskClosed({ checked: true }), true);
-  assert.equal(isTaskClosed({ is_completed: true }), true);
   assert.equal(isTaskClosed({ completed_at: "2026-12-17T10:00:00Z" }), true);
   assert.equal(isTaskClosed({ is_deleted: true }), true);
 
-  assert.equal(isNotFoundError({ response: { status: 404 } }), true);
-  assert.equal(isNotFoundError({ status: 404 }), true);
-  assert.equal(isNotFoundError({ response: { status: 500 } }), false);
-  assert.equal(isNotFoundError(new Error("timeout")), false);
-
-  assert.equal(formatDueLabel({ string: "tomorrow", date: "2026-12-18" }), "tomorrow");
-  assert.equal(formatDueLabel({ date: "2026-12-18" }), "2026-12-18");
-  assert.equal(formatDueLabel(null), undefined);
-
-  assert.equal(
-    formatCreatedMessage(
-      { content: "Pay rent", due: "tomorrow" },
-      { kind: "quickAdd", text: "Pay rent tomorrow", content: "Pay rent tomorrow" },
-    ),
-    "Pay rent (Due: tomorrow)",
-  );
-  assert.equal(
-    formatCreatedMessage(
-      { content: "Meeting notes" },
-      { kind: "structuredTask", content: "Meeting notes", description: "Details", subtitleHint: DESCRIPTION_SUBTITLE },
-    ),
-    "Meeting notes (Saved with description)",
-  );
+  assert.equal(isClosedTaskError({ response: { status: 404 } }), true);
+  assert.equal(isClosedTaskError({ response: { status: 403 } }), true);
+  assert.equal(isClosedTaskError({ response: { status: 500 } }), false);
+  assert.equal(isUnauthorizedError({ response: { status: 401 } }), true);
+  assert.equal(isUnauthorizedError({ response: { status: 403 } }), false);
 });

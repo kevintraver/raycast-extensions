@@ -288,9 +288,20 @@ type QuickAddTaskArgs = {
   auto_reminder?: boolean;
 };
 
-export async function quickAddTask(args: QuickAddTaskArgs) {
+export async function quickAddTask(args: QuickAddTaskArgs, config?: AxiosRequestConfig) {
   const todoistApi = getTodoistApi();
-  const { data } = await todoistApi.post<Task>("/tasks/quick", args);
+  const { data } = await todoistApi.post<Task>("/tasks/quick", args, config);
+  return data;
+}
+
+export type CreateTaskArgs = {
+  content: string;
+  description?: string;
+};
+
+export async function createTask(args: CreateTaskArgs, config?: AxiosRequestConfig) {
+  const todoistApi = getTodoistApi();
+  const { data } = await todoistApi.post<Task>("/tasks", args, config);
   return data;
 }
 

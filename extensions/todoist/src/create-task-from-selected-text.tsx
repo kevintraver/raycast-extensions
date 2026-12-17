@@ -1,10 +1,9 @@
 import { getPreferenceValues, getSelectedText } from "@raycast/api";
 
 import { CaptureAction, classifySelectedText, classifySelectionError } from "./helpers/quickCapture";
-import { runQuickCapture } from "./helpers/runQuickCapture";
-import { withTodoistApi } from "./helpers/withTodoistApi";
+import { runQuickCapture, showCaptureFailure } from "./helpers/runQuickCapture";
 
-async function CreateTaskFromSelectedText() {
+export default async function CreateTaskFromSelectedText() {
   const preferences = getPreferenceValues<Preferences.CreateTaskFromSelectedText>();
 
   let action: CaptureAction;
@@ -12,10 +11,13 @@ async function CreateTaskFromSelectedText() {
     const selectedText = await getSelectedText();
     action = classifySelectedText(selectedText);
   } catch (error) {
-    action = classifySelectionError(error);
+    const classified = classifySelectionError(error);
+    if (!classified) {
+      await showCaptureFailure("Unable to read selected text", error, Boolean(preferences.shouldCloseMainWindow));
+      return;
+    }
+    action = classified;
   }
 
   await runQuickCapture(action, preferences);
 }
-
-export default withTodoistApi(CreateTaskFromSelectedText);
